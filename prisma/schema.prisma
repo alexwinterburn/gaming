@@ -1,0 +1,1154 @@
+// Podium — skill-based gaming rewards platform
+//
+// Design notes
+// ------------
+// * Money is stored as integer minor units (cents) in BigInt columns. Never floats.
+// * The wallet is a strict double-entry ledger: every LedgerTransaction owns >= 2
+//   LedgerEntry rows whose signed amounts sum to exactly zero. Balances are derived
+//   from entries, and cached on LedgerAccount for read performance.
+// * Soft deletes (`deletedAt`) are used on records users can remove but compliance
+//   requires us to retain. Financial and audit records are never deleted.
+// * Every mutating admin action writes an AuditLog row.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  PLAYER
+  PARTNER
+  SUPPORT
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum AccountStatus {
+  PENDING // registered, onboarding incomplete
+  ACTIVE // fully onboarded and permitted to play
+  RESTRICTED // may play but cannot withdraw / enter paid challenges
+  SUSPENDED // no access
+  CLOSED // self-excluded or terminated
+}
+
+enum KycStatus {
+  NOT_STARTED
+  PENDING
+  IN_REVIEW
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum OnboardingStep {
+  ACCOUNT_CREATED
+  AGE_VERIFIED
+  JURISDICTION_CONFIRMED
+  TERMS_ACCEPTED
+  PROFILE_COMPLETED
+  GAME_LINKED
+  COMPLETE
+}
+
+enum GameAccountStatus {
+  PENDING
+  LINKED
+  FAILED
+  REVOKED
+  STALE
+}
+
+enum SkillTier {
+  BRONZE
+  SILVER
+  GOLD
+  PLATINUM
+  DIAMOND
+  ELITE
+}
+
+enum ChallengeFormat {
+  BENCHMARK // player vs their own skill-adjusted target
+  HEAD_TO_HEAD // player vs player
+  TOURNAMENT // leaderboard across many entrants
+}
+
+enum ChallengeStatus {
+  DRAFT
+  OPEN
+  LOCKED // entries closed, play window active
+  AWAITING_VERIFICATION
+  SETTLED
+  CANCELLED
+  EXPIRED
+}
+
+enum EntryStatus {
+  RESERVED // funds held, awaiting challenge start
+  ACTIVE
+  SUBMITTED // result submitted, awaiting verification
+  WON
+  LOST
+  VOID // refunded, does not count
+  DISQUALIFIED
+}
+
+enum LedgerAccountType {
+  USER_AVAILABLE
+  USER_RESERVED
+  USER_PENDING
+  SYSTEM_PAYMENT_GATEWAY
+  SYSTEM_PRIZE_POOL
+  SYSTEM_PLATFORM_FEE
+  SYSTEM_PROMOTION
+  SYSTEM_PAYOUT_CLEARING
+}
+
+enum LedgerTxType {
+  DEPOSIT
+  WITHDRAWAL
+  ENTRY_HOLD
+  ENTRY_CAPTURE
+  ENTRY_REFUND
+  PRIZE_PAYOUT
+  PLATFORM_FEE
+  PROMO_CREDIT
+  ADJUSTMENT
+  REVERSAL
+}
+
+enum LedgerTxStatus {
+  PENDING
+  POSTED
+  REVERSED
+  FAILED
+}
+
+enum WithdrawalStatus {
+  REQUESTED
+  COMPLIANCE_HOLD
+  APPROVED
+  REJECTED
+  PROCESSING
+  PAID
+  FAILED
+  CANCELLED
+}
+
+enum VerificationStatus {
+  AUTO_PENDING
+  AUTO_PASSED
+  AUTO_FAILED
+  MANUAL_REVIEW
+  APPROVED
+  REJECTED
+  ESCALATED
+}
+
+enum VerificationSource {
+  CONNECTOR_API
+  WEBHOOK
+  PLAYER_EVIDENCE
+  ADMIN_MANUAL
+}
+
+enum FraudFlagType {
+  DUPLICATE_ACCOUNT
+  DEVICE_SHARING
+  IP_ANOMALY
+  GEO_MISMATCH
+  VPN_DETECTED
+  IMPOSSIBLE_PERFORMANCE
+  ANTICHEAT_SIGNAL
+  PAYMENT_RISK
+  RAPID_WITHDRAWAL
+  COLLUSION
+  SMURFING
+  MANUAL_REPORT
+}
+
+enum FraudFlagStatus {
+  OPEN
+  INVESTIGATING
+  CONFIRMED
+  DISMISSED
+}
+
+enum RiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum PartnerStatus {
+  APPLIED
+  IN_REVIEW
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  PUSH
+}
+
+enum NotificationType {
+  MATCH_STARTED
+  MATCH_COMPLETED
+  PRIZE_CREDITED
+  WITHDRAWAL_APPROVED
+  WITHDRAWAL_REJECTED
+  VERIFICATION_NEEDED
+  ACCOUNT_RESTRICTED
+  PROMO_ANNOUNCEMENT
+  CHALLENGE_EXPIRING
+  KYC_REQUIRED
+  PARTNER_APPROVED
+  SYSTEM
+}
+
+enum TicketStatus {
+  OPEN
+  WAITING_ON_USER
+  WAITING_ON_SUPPORT
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum PromoType {
+  DEPOSIT_MATCH
+  FREE_ENTRY
+  RAKE_FREE
+  REFERRAL_BONUS
+}
+
+// ---------------------------------------------------------------------------
+// Identity & access
+// ---------------------------------------------------------------------------
+
+model User {
+  id              String        @id @default(cuid())
+  email           String        @unique
+  emailVerifiedAt DateTime?
+  passwordHash    String?
+  role            UserRole      @default(PLAYER)
+  status          AccountStatus @default(PENDING)
+  statusReason    String?
+
+  // Onboarding + compliance snapshot (denormalised for fast gating)
+  onboardingStep    OnboardingStep @default(ACCOUNT_CREATED)
+  dateOfBirth       DateTime?
+  countryCode       String?        @db.VarChar(2)
+  regionCode        String?        @db.VarChar(8)
+  kycStatus         KycStatus      @default(NOT_STARTED)
+  termsAcceptedAt   DateTime?
+  termsVersion      String?
+  selfExcludedUntil DateTime?
+
+  lastLoginAt      DateTime?
+  lastLoginIp      String?
+  failedLoginCount Int       @default(0)
+  lockedUntil      DateTime?
+
+  referredByCode String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  profile         UserProfile?
+  wallet          Wallet?
+  sessions        Session[]
+  consents        Consent[]
+  gameAccounts    GameAccount[]
+  skillRatings    SkillRating[]
+  challengesOwned Challenge[]         @relation("ChallengeCreator")
+  entries         ChallengeEntry[]
+  withdrawals     WithdrawalRequest[]
+  verifications   VerificationCase[]
+  fraudFlags      FraudFlag[]         @relation("FraudFlagSubject")
+  partner         Partner?
+  referralsMade   Referral[]          @relation("ReferralReferrer")
+  referral        Referral?           @relation("ReferralReferred")
+  notifications   Notification[]
+  auditLogs       AuditLog[]          @relation("AuditActor")
+  tickets         SupportTicket[]     @relation("TicketRequester")
+  ticketsAssigned SupportTicket[]     @relation("TicketAssignee")
+  ticketMessages  TicketMessage[]
+  devices         DeviceFingerprint[]
+  riskProfile     RiskProfile?
+
+  @@index([status])
+  @@index([role])
+  @@index([countryCode])
+  @@index([createdAt])
+  @@map("users")
+}
+
+model UserProfile {
+  id          String  @id @default(cuid())
+  userId      String  @unique
+  displayName String  @unique
+  avatarUrl   String?
+  bio         String?
+  timezone    String  @default("UTC")
+  city        String?
+
+  // Preferences
+  marketingOptIn  Boolean @default(false)
+  pushOptIn       Boolean @default(false)
+  preferredGameId String?
+
+  // Responsible-play self-limits (minor units / counts per period)
+  depositLimitDaily   BigInt?
+  entryLimitDaily     BigInt?
+  sessionLimitMinutes Int?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  user          User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  preferredGame Game? @relation(fields: [preferredGameId], references: [id])
+
+  @@map("user_profiles")
+}
+
+model Session {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  userAgent String?
+  ip        String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model Consent {
+  id        String   @id @default(cuid())
+  userId    String
+  kind      String // terms | privacy | marketing | age | jurisdiction | responsible_play
+  version   String
+  granted   Boolean  @default(true)
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, kind])
+  @@map("consents")
+}
+
+model DeviceFingerprint {
+  id          String   @id @default(cuid())
+  userId      String
+  fingerprint String
+  label       String?
+  userAgent   String?
+  lastIp      String?
+  lastSeenAt  DateTime @default(now())
+  trusted     Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, fingerprint])
+  @@index([fingerprint])
+  @@map("device_fingerprints")
+}
+
+model RiskProfile {
+  id              String    @id @default(cuid())
+  userId          String    @unique
+  score           Int       @default(0) // 0-100, higher = riskier
+  level           RiskLevel @default(LOW)
+  signals         Json      @default("{}")
+  lastEvaluatedAt DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("risk_profiles")
+}
+
+// ---------------------------------------------------------------------------
+// Games & linking
+// ---------------------------------------------------------------------------
+
+model Game {
+  id        String   @id @default(cuid())
+  slug      String   @unique
+  name      String
+  publisher String
+  connector String // key into the connector registry, e.g. "riot"
+  iconUrl   String?
+  heroUrl   String?
+  accentHex String   @default("#8AFF3C")
+  shortDesc String
+  platforms String[] @default([])
+  isActive  Boolean  @default(true)
+  isBeta    Boolean  @default(false)
+  sortOrder Int      @default(0)
+
+  // Which stats this title exposes, and how skill rating weights them.
+  statKeys     String[]  @default([])
+  ratingConfig Json      @default("{}")
+  /// House model tuning per title: target margin, hit-rate band, stat correlation.
+  houseConfig  Json      @default("{}")
+  /// Population priors per stat, recomputed nightly. Used to shrink low-sample players.
+  statPriors   Json      @default("{}")
+  statPriorsAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  gameAccounts GameAccount[]
+  skillRatings SkillRating[]
+  challenges   Challenge[]
+  matches      MatchResult[]
+  profiles     UserProfile[]
+
+  @@map("games")
+}
+
+model GameAccount {
+  id     String @id @default(cuid())
+  userId String
+  gameId String
+
+  externalId   String // publisher-side account id (puuid, steamid64, ...)
+  handle       String // display handle, e.g. "Nova#EUW"
+  platform     String? // pc | psn | xbox
+  region       String?
+  status       GameAccountStatus @default(PENDING)
+  statusReason String?
+
+  // Tokens are stored encrypted at rest by the connector layer. Mock adapters
+  // write opaque placeholders so nothing sensitive lands in dev databases.
+  accessTokenEnc  String?
+  refreshTokenEnc String?
+  tokenExpiresAt  DateTime?
+
+  verifiedAt   DateTime?
+  lastSyncedAt DateTime?
+  syncCursor   String?
+  metadata     Json      @default("{}")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  game    Game          @relation(fields: [gameId], references: [id])
+  matches MatchResult[]
+
+  @@unique([gameId, externalId])
+  @@unique([userId, gameId])
+  @@index([userId])
+  @@index([status])
+  @@map("game_accounts")
+}
+
+// ---------------------------------------------------------------------------
+// Skill rating
+// ---------------------------------------------------------------------------
+
+model SkillRating {
+  id     String @id @default(cuid())
+  userId String
+  gameId String
+
+  rating       Float     @default(1000)
+  confidence   Float     @default(0.2) // 0..1, rises with sample size + consistency
+  deviation    Float     @default(350) // Glicko-style rating deviation
+  tier         SkillTier @default(BRONZE)
+  trend        Float     @default(0) // signed delta over trailing window
+  matchesRated Int       @default(0)
+  volatility   Float     @default(0.06)
+
+  benchmarkStats Json      @default("{}") // per-stat rolling means used for benchmarks
+  lastMatchAt    DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user    User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  game    Game               @relation(fields: [gameId], references: [id])
+  history SkillRatingEvent[]
+
+  @@unique([userId, gameId])
+  @@index([gameId, rating])
+  @@map("skill_ratings")
+}
+
+model SkillRatingEvent {
+  id            String  @id @default(cuid())
+  skillRatingId String
+  matchResultId String?
+
+  ratingBefore     Float
+  ratingAfter      Float
+  delta            Float
+  confidenceBefore Float
+  confidenceAfter  Float
+  // Human-readable breakdown: "Beat your kill benchmark by 34% (+18)"
+  reasons          Json   @default("[]")
+  summary          String
+
+  createdAt DateTime @default(now())
+
+  skillRating SkillRating  @relation(fields: [skillRatingId], references: [id], onDelete: Cascade)
+  matchResult MatchResult? @relation(fields: [matchResultId], references: [id])
+
+  @@index([skillRatingId, createdAt])
+  @@map("skill_rating_events")
+}
+
+// ---------------------------------------------------------------------------
+// Challenges
+// ---------------------------------------------------------------------------
+
+model Challenge {
+  id        String  @id @default(cuid())
+  slug      String  @unique
+  gameId    String
+  creatorId String?
+
+  title       String
+  description String
+  format      ChallengeFormat
+  status      ChallengeStatus @default(OPEN)
+
+  entryFeeCents BigInt
+  prizeCents    BigInt // benchmark/h2h: payout to a winner
+  rakeBps       Int    @default(1000) // platform fee, basis points of entry pool
+  currency      String @default("USD")
+
+  difficulty           Int        @default(2) // 1..5
+  /// Hit rate the house is pricing for. Objectives are solved to produce it.
+  targetWinProbability Float?
+  /// Expected gross margin at that hit rate, recorded at publish time.
+  houseMarginBps       Int?
+  minSkillRating       Int?
+  maxSkillRating       Int?
+  minTier              SkillTier?
+  maxEntrants          Int        @default(1)
+  entrantCount         Int        @default(0)
+
+  // Objectives evaluated by the verification engine, e.g.
+  // [{ stat: "kills", op: "gte", value: 12, benchmarkMultiplier: 1.15 }]
+  objectives     Json
+  rules          Json @default("{}")
+  eligibility    Json @default("{}") // country allow/deny, kyc requirement, min account age
+  prizeStructure Json @default("[]") // tournaments: [{ place: 1, pct: 5000 }, ...]
+
+  opensAt   DateTime  @default(now())
+  startsAt  DateTime?
+  expiresAt DateTime
+  settledAt DateTime?
+
+  isFeatured Boolean @default(false)
+  bannerUrl  String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  game    Game             @relation(fields: [gameId], references: [id])
+  creator User?            @relation("ChallengeCreator", fields: [creatorId], references: [id])
+  entries ChallengeEntry[]
+
+  @@index([status, expiresAt])
+  @@index([gameId, status])
+  @@index([format])
+  @@map("challenges")
+}
+
+model ChallengeEntry {
+  id          String @id @default(cuid())
+  challengeId String
+  userId      String
+
+  status        EntryStatus @default(RESERVED)
+  entryFeeCents BigInt
+  payoutCents   BigInt      @default(0)
+
+  // Snapshot of the player's benchmark at entry time — this is what they must beat.
+  skillRatingAtEntry     Float?
+  /// Modelled joint probability this player clears every objective. Frozen at
+  /// entry so realised hit rate can be reconciled against the model later.
+  modelledWinProbability Float?
+  /// Expected house margin on this specific entry, in basis points.
+  expectedMarginBps      Int?
+  targets                Json   @default("{}")
+  achieved               Json   @default("{}")
+  score                  Float?
+  placement              Int?
+
+  joinedAt    DateTime  @default(now())
+  submittedAt DateTime?
+  settledAt   DateTime?
+
+  ip                String?
+  deviceFingerprint String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  challenge     Challenge           @relation(fields: [challengeId], references: [id], onDelete: Cascade)
+  user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  matchResults  MatchResult[]
+  verifications VerificationCase[]
+  ledgerTxs     LedgerTransaction[]
+
+  @@unique([challengeId, userId])
+  @@index([userId, status])
+  @@index([challengeId, status])
+  @@map("challenge_entries")
+}
+
+model MatchResult {
+  id            String  @id @default(cuid())
+  gameId        String
+  gameAccountId String
+  entryId       String?
+
+  externalMatchId String
+  playedAt        DateTime
+  durationSeconds Int      @default(0)
+  mode            String?
+  map             String?
+  placement       Int?
+  won             Boolean  @default(false)
+
+  // Normalised stats: { kills: 21, deaths: 9, assists: 4, damage: 4210, ... }
+  stats   Json
+  raw     Json               @default("{}")
+  source  VerificationSource @default(CONNECTOR_API)
+  trusted Boolean            @default(false)
+
+  createdAt DateTime @default(now())
+
+  game          Game               @relation(fields: [gameId], references: [id])
+  gameAccount   GameAccount        @relation(fields: [gameAccountId], references: [id], onDelete: Cascade)
+  entry         ChallengeEntry?    @relation(fields: [entryId], references: [id])
+  ratingEvents  SkillRatingEvent[]
+  verifications VerificationCase[]
+
+  @@unique([gameId, externalMatchId, gameAccountId])
+  @@index([gameAccountId, playedAt])
+  @@map("match_results")
+}
+
+// ---------------------------------------------------------------------------
+// Wallet & double-entry ledger
+// ---------------------------------------------------------------------------
+
+model Wallet {
+  id       String @id @default(cuid())
+  userId   String @unique
+  currency String @default("USD")
+
+  // Cached, derived from ledger entries. Reconciled by a scheduled job.
+  availableCents BigInt @default(0)
+  reservedCents  BigInt @default(0)
+  pendingCents   BigInt @default(0)
+
+  lifetimeDepositsCents    BigInt @default(0)
+  lifetimeWithdrawalsCents BigInt @default(0)
+  lifetimeWinningsCents    BigInt @default(0)
+
+  frozen       Boolean @default(false)
+  frozenReason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accounts LedgerAccount[]
+
+  @@map("wallets")
+}
+
+/// One balance-bearing account. User wallets own three (available/reserved/pending);
+/// the platform owns singleton system accounts keyed by type with walletId = null.
+model LedgerAccount {
+  id           String            @id @default(cuid())
+  walletId     String?
+  type         LedgerAccountType
+  currency     String            @default("USD")
+  /// Cached sum of entries. Authoritative value is always SUM(entries.amountCents).
+  balanceCents BigInt            @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  wallet  Wallet?       @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  entries LedgerEntry[]
+
+  @@unique([walletId, type, currency])
+  @@index([type])
+  @@map("ledger_accounts")
+}
+
+/// A balanced group of entries. Entries always sum to zero across the transaction.
+model LedgerTransaction {
+  id       String         @id @default(cuid())
+  type     LedgerTxType
+  status   LedgerTxStatus @default(POSTED)
+  currency String         @default("USD")
+
+  /// Absolute value moved, for reporting. Sum of positive entries.
+  amountCents    BigInt
+  description    String
+  /// Caller-supplied key that makes posting idempotent (e.g. "entry-hold:<entryId>").
+  idempotencyKey String  @unique
+  /// Set when this transaction reverses another.
+  reversesId     String? @unique
+
+  entryId      String?
+  withdrawalId String?
+  externalRef  String? // gateway payment intent / payout id
+  metadata     Json    @default("{}")
+
+  postedAt  DateTime @default(now())
+  createdAt DateTime @default(now())
+  createdBy String?
+
+  entries    LedgerEntry[]
+  reverses   LedgerTransaction? @relation("Reversal", fields: [reversesId], references: [id])
+  reversedBy LedgerTransaction? @relation("Reversal")
+  entry      ChallengeEntry?    @relation(fields: [entryId], references: [id])
+  withdrawal WithdrawalRequest? @relation(fields: [withdrawalId], references: [id])
+
+  @@index([type, postedAt])
+  @@index([entryId])
+  @@map("ledger_transactions")
+}
+
+model LedgerEntry {
+  id            String  @id @default(cuid())
+  transactionId String
+  accountId     String
+  /// Signed. Debit to an account is positive, credit is negative.
+  amountCents   BigInt
+  currency      String  @default("USD")
+  memo          String?
+
+  createdAt DateTime @default(now())
+
+  transaction LedgerTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  account     LedgerAccount     @relation(fields: [accountId], references: [id])
+
+  @@index([accountId, createdAt])
+  @@index([transactionId])
+  @@map("ledger_entries")
+}
+
+model WithdrawalRequest {
+  id          String           @id @default(cuid())
+  userId      String
+  amountCents BigInt
+  feeCents    BigInt           @default(0)
+  netCents    BigInt
+  currency    String           @default("USD")
+  status      WithdrawalStatus @default(REQUESTED)
+
+  method      String // bank_transfer | card | paypal (abstraction key)
+  destination Json // tokenised destination reference, never raw PAN/IBAN
+  providerRef String?
+
+  complianceChecks Json      @default("[]") // [{ code, passed, detail }]
+  riskLevel        RiskLevel @default(LOW)
+  reviewedById     String?
+  reviewedAt       DateTime?
+  reviewNote       String?
+  failureReason    String?
+
+  requestedAt DateTime  @default(now())
+  paidAt      DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user      User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerTxs LedgerTransaction[]
+
+  @@index([status, requestedAt])
+  @@index([userId])
+  @@map("withdrawal_requests")
+}
+
+// ---------------------------------------------------------------------------
+// Verification & fraud
+// ---------------------------------------------------------------------------
+
+model VerificationCase {
+  id            String  @id @default(cuid())
+  entryId       String?
+  userId        String
+  matchResultId String?
+
+  status VerificationStatus @default(AUTO_PENDING)
+  source VerificationSource @default(CONNECTOR_API)
+
+  /// Result of the deterministic rule engine: [{ rule, passed, detail, weight }]
+  autoChecks    Json  @default("[]")
+  autoScore     Float @default(0)
+  claimedStats  Json  @default("{}")
+  observedStats Json  @default("{}")
+  discrepancies Json  @default("[]")
+
+  reviewedById String?
+  reviewedAt   DateTime?
+  reviewNote   String?
+  decision     String?
+  slaDueAt     DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  entry       ChallengeEntry?        @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  user        User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  matchResult MatchResult?           @relation(fields: [matchResultId], references: [id])
+  evidence    VerificationEvidence[]
+
+  @@index([status, createdAt])
+  @@index([userId])
+  @@map("verification_cases")
+}
+
+model VerificationEvidence {
+  id     String @id @default(cuid())
+  caseId String
+
+  kind        String // screenshot | clip | api_payload | webhook_payload
+  storageKey  String
+  mimeType    String?
+  sizeBytes   Int?
+  checksum    String?
+  uploadedBy  String?
+  /// Retained for the dispute window; see COMPLIANCE.evidenceRetentionDays.
+  retainUntil DateTime?
+  metadata    Json      @default("{}")
+
+  createdAt DateTime @default(now())
+
+  case VerificationCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId])
+  @@map("verification_evidence")
+}
+
+model FraudFlag {
+  id      String  @id @default(cuid())
+  userId  String
+  entryId String?
+
+  type     FraudFlagType
+  status   FraudFlagStatus @default(OPEN)
+  severity RiskLevel       @default(MEDIUM)
+  score    Int             @default(0)
+
+  title    String
+  detail   String
+  evidence Json   @default("{}")
+
+  resolvedById String?
+  resolvedAt   DateTime?
+  resolution   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation("FraudFlagSubject", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, severity])
+  @@index([userId])
+  @@map("fraud_flags")
+}
+
+// ---------------------------------------------------------------------------
+// Partners & referrals
+// ---------------------------------------------------------------------------
+
+model Partner {
+  id     String @id @default(cuid())
+  userId String @unique
+
+  handle       String        @unique
+  displayName  String
+  status       PartnerStatus @default(APPLIED)
+  tier         String        @default("CREATOR") // CREATOR | AFFILIATE | COMMUNITY
+  referralCode String        @unique
+
+  platforms       Json      @default("[]") // [{ network: "twitch", url, followers }]
+  audienceSize    Int       @default(0)
+  applicationNote String?
+  approvedAt      DateTime?
+  approvedById    String?
+  rejectionNote   String?
+
+  revShareBps      Int    @default(1000) // share of platform rake on referred entries
+  signupBonusCents BigInt @default(500)
+
+  lifetimeReferrals   Int    @default(0)
+  lifetimeEarnedCents BigInt @default(0)
+
+  campaignSlug String? @unique
+  campaignCopy Json    @default("{}")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  referrals Referral[]
+
+  @@index([status])
+  @@map("partners")
+}
+
+model Referral {
+  id         String  @id @default(cuid())
+  partnerId  String?
+  referrerId String?
+  referredId String  @unique
+  code       String
+
+  landedAt       DateTime  @default(now())
+  convertedAt    DateTime?
+  firstDepositAt DateTime?
+  rewardCents    BigInt    @default(0)
+  rewardPaidAt   DateTime?
+
+  utm      Json @default("{}")
+  metadata Json @default("{}")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  partner  Partner? @relation(fields: [partnerId], references: [id])
+  referrer User?    @relation("ReferralReferrer", fields: [referrerId], references: [id])
+  referred User     @relation("ReferralReferred", fields: [referredId], references: [id], onDelete: Cascade)
+
+  @@index([code])
+  @@index([partnerId])
+  @@map("referrals")
+}
+
+// ---------------------------------------------------------------------------
+// Notifications, CMS, support, audit
+// ---------------------------------------------------------------------------
+
+model Notification {
+  id      String              @id @default(cuid())
+  userId  String
+  type    NotificationType
+  channel NotificationChannel @default(IN_APP)
+
+  title String
+  body  String
+  href  String?
+  icon  String?
+  data  Json    @default("{}")
+
+  readAt        DateTime?
+  deliveredAt   DateTime?
+  failedAt      DateTime?
+  failureReason String?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@index([createdAt])
+  @@map("notifications")
+}
+
+model PromoCampaign {
+  id     String    @id @default(cuid())
+  code   String    @unique
+  name   String
+  type   PromoType
+  status String    @default("DRAFT") // DRAFT | ACTIVE | PAUSED | ENDED
+
+  description    String
+  valueCents     BigInt @default(0)
+  valueBps       Int    @default(0)
+  maxRedemptions Int    @default(0) // 0 = unlimited
+  redemptions    Int    @default(0)
+  perUserLimit   Int    @default(1)
+
+  eligibility Json      @default("{}")
+  startsAt    DateTime  @default(now())
+  endsAt      DateTime?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([status])
+  @@map("promo_campaigns")
+}
+
+model CmsBlock {
+  id        String  @id @default(cuid())
+  key       String  @unique
+  locale    String  @default("en")
+  title     String
+  body      String
+  published Boolean @default(true)
+  data      Json    @default("{}")
+  version   Int     @default(1)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("cms_blocks")
+}
+
+model SupportTicket {
+  id         String  @id @default(cuid())
+  number     Int     @default(autoincrement())
+  userId     String
+  assigneeId String?
+
+  subject  String
+  category String         @default("general")
+  status   TicketStatus   @default(OPEN)
+  priority TicketPriority @default(NORMAL)
+
+  firstResponseAt DateTime?
+  resolvedAt      DateTime?
+  metadata        Json      @default("{}")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User            @relation("TicketRequester", fields: [userId], references: [id], onDelete: Cascade)
+  assignee User?           @relation("TicketAssignee", fields: [assigneeId], references: [id])
+  messages TicketMessage[]
+
+  @@index([status, priority])
+  @@map("support_tickets")
+}
+
+model TicketMessage {
+  id       String  @id @default(cuid())
+  ticketId String
+  authorId String?
+  body     String
+  internal Boolean @default(false)
+
+  createdAt DateTime @default(now())
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author User?         @relation(fields: [authorId], references: [id])
+
+  @@index([ticketId])
+  @@map("ticket_messages")
+}
+
+/// Append-only. Never updated or deleted.
+model AuditLog {
+  id        String    @id @default(cuid())
+  actorId   String?
+  actorRole UserRole?
+
+  action     String // e.g. "withdrawal.approve"
+  entityType String
+  entityId   String
+  summary    String
+  before     Json?
+  after      Json?
+  reason     String?
+
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+  @@index([action])
+  @@map("audit_logs")
+}
+
+/// Key/value store for runtime-configurable jurisdiction + platform rules.
+model PlatformSetting {
+  key         String   @id
+  value       Json
+  description String?
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@map("platform_settings")
+}
+
+model JurisdictionRule {
+  id          String  @id @default(cuid())
+  countryCode String  @db.VarChar(2)
+  regionCode  String? @db.VarChar(8)
+
+  allowed            Boolean @default(true)
+  minAge             Int     @default(18)
+  paidPlayAllowed    Boolean @default(true)
+  kycRequiredForPlay Boolean @default(false)
+  kycThresholdCents  BigInt  @default(50000)
+  maxDailyEntryCents BigInt  @default(50000)
+  note               String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([countryCode, regionCode])
+  @@map("jurisdiction_rules")
+}
+
+/// Idempotency + replay protection for inbound match/payment webhooks.
+model WebhookEvent {
+  id          String    @id @default(cuid())
+  provider    String
+  externalId  String
+  eventType   String
+  signature   String?
+  payload     Json
+  processedAt DateTime?
+  error       String?
+  attempts    Int       @default(0)
+
+  createdAt DateTime @default(now())
+
+  @@unique([provider, externalId])
+  @@index([processedAt])
+  @@map("webhook_events")
+}
