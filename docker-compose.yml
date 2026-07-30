@@ -1,0 +1,98 @@
+# Local development stack.
+#
+#   docker compose up -d          # postgres + redis only
+#   docker compose --profile app up --build   # everything, including the app
+#
+# The app and worker profiles are opt-in so the common case — running Next.js
+# on the host against containerised infrastructure — stays fast.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: podium-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: podium
+      POSTGRES_PASSWORD: podium
+      POSTGRES_DB: podium
+      # Multiple databases are created by the init script below.
+      POSTGRES_MULTIPLE_DATABASES: podium_test
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/init-databases.sh:/docker-entrypoint-initdb.d/init-databases.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U podium -d podium"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: podium-redis
+    restart: unless-stopped
+    # No persistence: everything in Redis is a cache, a rate-limit bucket or a
+    # replayable job. Losing it must never lose money.
+    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    container_name: podium-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://podium:podium@postgres:5432/podium?schema=public
+      REDIS_URL: redis://redis:6379
+      NEXT_PUBLIC_APP_URL: http://localhost:3000
+      NODE_ENV: production
+      AUTH_SECRET: ${AUTH_SECRET:-dev-only-insecure-secret-change-me-in-production-0123456789}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-dev-only-insecure-encryption-key-change-me-0123456789abcd}
+      PAYMENTS_PROVIDER: ${PAYMENTS_PROVIDER:-mock}
+      CONNECTOR_MODE: ${CONNECTOR_MODE:-mock}
+      MATCH_WEBHOOK_SECRET: ${MATCH_WEBHOOK_SECRET:-dev-match-webhook-secret}
+      EMAIL_PROVIDER: console
+    ports:
+      - "3000:3000"
+    command: sh -c "npx prisma migrate deploy && node server.js"
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    container_name: podium-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://podium:podium@postgres:5432/podium?schema=public
+      REDIS_URL: redis://redis:6379
+      NODE_ENV: production
+      AUTH_SECRET: ${AUTH_SECRET:-dev-only-insecure-secret-change-me-in-production-0123456789}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-dev-only-insecure-encryption-key-change-me-0123456789abcd}
+      PAYMENTS_PROVIDER: ${PAYMENTS_PROVIDER:-mock}
+      CONNECTOR_MODE: ${CONNECTOR_MODE:-mock}
+      EMAIL_PROVIDER: console
+
+volumes:
+  postgres-data:

@@ -1,0 +1,118 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  * {
+    @apply border-white/5;
+  }
+
+  html {
+    @apply antialiased;
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    @apply bg-ink-950 text-white/90;
+    font-family: var(--font-sans);
+    /* Keeps the mobile app shell clear of the home indicator. */
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  ::selection {
+    @apply bg-volt-400/30 text-white;
+  }
+
+  :focus-visible {
+    @apply outline-none ring-2 ring-volt-400/70 ring-offset-2 ring-offset-ink-950;
+  }
+
+  /* Number-heavy UI reads better with tabular figures. */
+  .tnum {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+}
+
+@layer components {
+  .surface {
+    @apply rounded-2xl border border-white/[0.06] bg-ink-900/80 shadow-card backdrop-blur-sm;
+  }
+
+  .surface-raised {
+    @apply rounded-2xl border border-white/[0.08] bg-ink-850 shadow-lift;
+  }
+
+  .hairline {
+    @apply border-white/[0.06];
+  }
+
+  .label {
+    @apply text-2xs font-semibold uppercase tracking-[0.12em] text-muted;
+  }
+
+  /* Sweeping highlight used on hero and featured cards. */
+  .sheen::before {
+    content: "";
+    @apply pointer-events-none absolute inset-0 rounded-[inherit] bg-volt-sheen opacity-70;
+  }
+
+  .grid-bg {
+    @apply bg-grid-fade bg-grid;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    height: 6px;
+    width: 6px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-white/10;
+  }
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  /* Horizontal snap rails for mobile card carousels. */
+  .snap-rail {
+    @apply flex snap-x snap-mandatory gap-3 overflow-x-auto scrollbar-thin;
+    scroll-padding-inline: 1rem;
+  }
+  .snap-rail > * {
+    @apply snap-start shrink-0;
+  }
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+  .text-pretty {
+    text-wrap: pretty;
+  }
+  .mask-fade-r {
+    mask-image: linear-gradient(to right, black 85%, transparent 100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

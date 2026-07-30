@@ -1,0 +1,25 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+coverage/
+*.tsbuildinfo
+next-env.d.ts.bak
+
+.env
+.env.local
+.env.*.local
+!.env.example
+
+.DS_Store
+*.log
+npm-debug.log*
+.vscode/
+.idea/
+
+/uploads
+/storage
+
+# Test env is committed as an example; local overrides are not
+.env.test.local
