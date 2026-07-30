@@ -17,7 +17,9 @@
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
     "db:reset": "prisma migrate reset --force",
-    "worker": "tsx src/lib/queue/worker.ts"
+    "worker": "tsx src/lib/queue/worker.ts",
+    "screenshots": "node scripts/screenshot.mjs",
+    "gallery": "node scripts/build-gallery.mjs"
   },
   "prisma": {
     "seed": "tsx prisma/seed.ts"
@@ -48,6 +50,7 @@
     "dotenv": "^17.4.2",
     "eslint": "^9.39.5",
     "eslint-config-next": "^15.5.22",
+    "playwright": "^1.62.1",
     "postcss": "^8.5.25",
     "prisma": "^6.19.3",
     "tailwindcss": "^3.4.19",

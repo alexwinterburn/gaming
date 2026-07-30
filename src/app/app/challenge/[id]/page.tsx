@@ -399,6 +399,7 @@ export default async function ChallengeDetailPage({
               winProbability={preview.winProbability}
               targets={preview.targets}
               payoutMultiple={preview.economics.payoutMultiple}
+              format={challenge.format}
             />
           )}
 
@@ -411,6 +412,7 @@ export default async function ChallengeDetailPage({
                   ? Number(challenge.prizeCents) / Number(myEntry.entryFeeCents)
                   : undefined
               }
+              format={challenge.format}
             />
           )}
 

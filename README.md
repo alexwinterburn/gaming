@@ -73,6 +73,22 @@ the truth.
 docker compose --profile app up --build
 ```
 
+### Reviewing every screen without running it
+
+`scripts/screenshot.mjs` drives a headless browser through every route in three
+passes — public, signed-in player, admin — and captures full-page renders at
+desktop and mobile. `scripts/build-gallery.mjs` turns those into a single
+self-contained HTML contact sheet with no external assets.
+
+```bash
+npm run build && npx next start -p 3100     # serve the production build
+npm run screenshots -- http://localhost:3100 ./screenshots
+npm run gallery -- ./screenshots ./screenshots ./gallery.html
+```
+
+Open `gallery.html` in any browser: 48 plates grouped by surface, click through
+for the full-height capture of each.
+
 ---
 
 ## The benchmark & house model

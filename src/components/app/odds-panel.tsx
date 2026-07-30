@@ -23,11 +23,19 @@ export function OddsPanel({
   winProbability,
   targets,
   payoutMultiple,
+  format = "BENCHMARK",
   className,
 }: {
   winProbability: number | null;
   targets: ResolvedObjective[];
   payoutMultiple?: number;
+  /**
+   * Only a benchmark challenge is pass/fail on the objectives, so only there
+   * does "cleared every target" mean "won". Tournaments and head-to-heads pay
+   * by placement — a player can be paid without clearing everything — so the
+   * same number must not be labelled as their chance of winning.
+   */
+  format?: "BENCHMARK" | "HEAD_TO_HEAD" | "TOURNAMENT";
   className?: string;
 }) {
   if (winProbability === null) {
@@ -44,12 +52,15 @@ export function OddsPanel({
 
   const band = bandFor(winProbability);
   const oneIn = winProbability > 0 ? Math.round(1 / winProbability) : 0;
+  const isBenchmark = format === "BENCHMARK";
 
   return (
     <Card className={cn("p-5", className)}>
       <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="label">Your shot at this</p>
+          <p className="label">
+            {isBenchmark ? "Your shot at this" : "Chance of clearing every target"}
+          </p>
           <p className="tnum mt-1 text-4xl font-extrabold tracking-tight text-white">
             {pct(winProbability)}
           </p>
@@ -63,7 +74,15 @@ export function OddsPanel({
       <Progress value={winProbability} tone={band.tone} className="mt-4" />
       <p className="mt-2 text-sm text-muted text-pretty">{band.copy}</p>
 
-      {payoutMultiple !== undefined && payoutMultiple > 0 && (
+      {!isBenchmark && (
+        <p className="mt-3 rounded-lg border border-surge-500/20 bg-surge-500/[0.06] p-3 text-xs text-white/70 text-pretty">
+          {format === "TOURNAMENT"
+            ? "This is a leaderboard, not pass/fail — you're ranked against every entrant on benchmark-relative performance, so you can finish in the money without clearing every target. Treat this as a floor."
+            : "This is head to head — the higher score takes the pot, so you can win without clearing every target. Treat this as a floor."}
+        </p>
+      )}
+
+      {isBenchmark && payoutMultiple !== undefined && payoutMultiple > 0 && (
         <p className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-muted text-pretty">
           Paying {payoutMultiple.toFixed(1)}× your entry at a {pct(winProbability)} hit rate.
           Break-even for you sits at {pct(1 / payoutMultiple)} — above that you&apos;re ahead in the
